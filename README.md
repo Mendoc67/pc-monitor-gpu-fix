@@ -53,6 +53,7 @@ No other behaviour is changed.
 | `src/Verify/` | Headless x86 verifier that loads the **patched** exe, runs the real `GetPCParam` against the real SDK and prints the captured `GPUT` entries. |
 | `scripts/build.ps1` | Builds both tools. |
 | `scripts/deploy.ps1` | Elevated script: stops the app, verifies the patch, backs up the installed exe, installs the patched exe, restarts the app. |
+| `scripts/autostart.ps1` | Registers a logon Task Scheduler entry that starts the app elevated **without a UAC prompt**. |
 
 This repository does **not** contain any copyrighted binaries. You patch your
 own copy of `PC Monitor.exe`. No decompiled source of the app or the CPUID SDK
@@ -115,6 +116,28 @@ is included.
    original, then copy the patched exe over the installed one and restart the
    app. `scripts\deploy.ps1` does all of this for you when run as
    Administrator.
+
+## Autostart without the UAC prompt
+
+The app's manifest requests `requireAdministrator`, so Windows shows a UAC
+prompt on every direct launch (double-click, Startup folder shortcut, etc.).
+**Code signing does not suppress this** — only auto-elevating Microsoft
+binaries are exempt. The supported way to run an elevated app automatically
+at logon without a prompt is a Task Scheduler entry with
+`RunLevel = Highest`:
+
+```powershell
+# run once as Administrator
+Start-Process powershell -Verb RunAs -ArgumentList '-ExecutionPolicy','Bypass','-File','D:\pc-monitor-gpu-fix\scripts\autostart.ps1'
+```
+
+The script registers a task named `PC Monitor` that launches the app at your
+logon in your interactive session, elevated, silently. Remove it with the
+`-Uninstall` switch. You can also start it on demand any time:
+
+```powershell
+Start-ScheduledTask -TaskName "PC Monitor"
+```
 
 ## Notes
 
