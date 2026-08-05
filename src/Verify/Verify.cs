@@ -78,9 +78,11 @@ class Verify
 
             FieldInfo gputField = clsMainType.GetField("GPUT", BindingFlags.Public | BindingFlags.Static);
             FieldInfo gpuUtilField = clsMainType.GetField("GPUUtilize", BindingFlags.Public | BindingFlags.Static);
+            FieldInfo fansRpm2Field = clsMainType.GetField("FansRPM2", BindingFlags.Public | BindingFlags.Static);
 
             DumpList("GPUT", gputField);
             DumpList("GPUUtilize", gpuUtilField);
+            DumpList("FansRPM2", fansRpm2Field);
 
             object gput0 = gputField.GetValue(null);
             int gpuTempC = -1;
@@ -89,6 +91,7 @@ class Verify
                 object kv = ((IList)gput0)[0];
                 double val = Convert.ToDouble(kv.GetType().GetField("Value").GetValue(kv));
                 gpuTempC = (int)Math.Floor(val);
+                Log("GPUT[0] sensor = " + (string)kv.GetType().GetField("Key").GetValue(kv));
             }
             Log("GPUT[0] floor value (GPUTempC) = " + gpuTempC);
 

@@ -2,56 +2,260 @@ using System;
 using System.Linq;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
+using Mono.Cecil.Rocks;
 
 /// <summary>
-/// Patches ComputereMonitor.frmMain::GetPCParam in a copy of "PC Monitor.exe"
-/// so the GPU temperature filter accepts any temperature sensor on a
-/// DISPLAY_ADAPTER device (class 32) instead of only sensors whose name
-/// contains "gpu".
+/// Patches a copy of "PC Monitor.exe".
 ///
-/// Usage: Patcher <input.exe> <output.exe>
+/// Features (all on by default):
+///  1. GPU temperature filter: accept any temperature sensor on a
+///     DISPLAY_ADAPTER device (class 32) instead of only sensors whose name
+///     contains "gpu"  -> fixes AMD cards that report Global/Hot Spot/Memory.
+///  2. Fan RPM fill:  populate the (currently never-filled) FansRPM2 list so
+///     the app's fan selection dropdown actually works.
+///  3. GPU temp ordering: move the preferred sensor (Global by default) to
+///     the front of ClsMain.GPUT so GPUT[0] (what the app displays) is the
+///     edge temperature instead of the Memory junction sensor.
+///
+/// Usage:
+///   Patcher <input.exe> <output.exe> [--sensor <Global|HotSpot|Memory|none>] [--no-fan] [--no-reorder]
+///   Patcher --check <exe>
 /// </summary>
 class Patcher
 {
+    const int CLASS_DEVICE_DISPLAY_ADAPTER = 32;
+    const int SENSOR_CLASS_FAN = 12288;
+
     static int Main(string[] args)
     {
-        if (args.Length < 2)
+        if (args.Length == 0)
         {
-            Console.Error.WriteLine("usage: Patcher <input.exe> <output.exe>");
+            Console.WriteLine("usage:");
+            Console.WriteLine("  Patcher <input.exe> <output.exe> [--sensor <Global|HotSpot|Memory|none>] [--no-fan] [--no-reorder]");
+            Console.WriteLine("  Patcher --check <exe>");
             return 1;
         }
 
+        if (args[0] == "--check")
+        {
+            if (args.Length < 2) return Main(new string[0]);
+            return Check(args[1]);
+        }
+
+        if (args.Length < 2) return Main(new string[0]);
+
         string input = args[0];
         string output = args[1];
+        string sensor = "Global";
+        bool fanFix = true;
+        bool reorder = true;
 
-        using (ModuleDefinition module = ModuleDefinition.ReadModule(input, new ReaderParameters
+        for (int i = 2; i < args.Length; i++)
         {
-            ReadSymbols = false,
-            InMemory = true,
-            AssemblyResolver = new DefaultAssemblyResolver()
-        }))
+            switch (args[i])
+            {
+                case "--sensor":
+                    if (i + 1 < args.Length) sensor = args[++i];
+                    break;
+                case "--no-fan":
+                    fanFix = false;
+                    break;
+                case "--no-reorder":
+                    reorder = false;
+                    break;
+            }
+        }
+
+        try
         {
-            TypeDefinition frmMain = module.Types.FirstOrDefault(t => t.FullName == "ComputereMonitor.frmMain");
-            if (frmMain == null) throw new Exception("frmMain type not found");
+            using (ModuleDefinition module = ModuleDefinition.ReadModule(input, new ReaderParameters
+            {
+                ReadSymbols = false,
+                InMemory = true,
+                AssemblyResolver = new DefaultAssemblyResolver()
+            }))
+            {
+                var ctx = new Ctx(module);
+                ctx.Locate();
 
-            MethodDefinition getPCParam = frmMain.Methods.FirstOrDefault(m => m.Name == "GetPCParam");
-            if (getPCParam == null) throw new Exception("GetPCParam not found");
+                ctx.PatchGpuTempFilter();
+                if (fanFix) ctx.PatchFanFill();
+                if (reorder && !string.Equals(sensor, "none", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx.AddReorderHelper();
+                    ctx.InjectReorderCall(sensor);
+                }
 
-            TypeDefinition programType = module.Types.First(t => t.FullName == "ComputereMonitor.Program");
-            FieldDefinition pSdkField = programType.Fields.First(f => f.Name == "pSDK");
+                ctx.FinalizeBody();
+                module.Write(output);
+            }
+            Console.WriteLine("Patched OK: " + output);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("ERROR: " + ex.Message);
+            return 3;
+        }
+    }
 
-            TypeDefinition sdkType = module.Types.First(t => t.FullName == "CPUIDSDK");
-            MethodDefinition getDeviceClass = sdkType.Methods.First(m =>
+    static int Check(string exe)
+    {
+        try
+        {
+            using (ModuleDefinition module = ModuleDefinition.ReadModule(exe, new ReaderParameters { ReadSymbols = false, InMemory = true, AssemblyResolver = new DefaultAssemblyResolver() }))
+            {
+                var ctx = new Ctx(module);
+                ctx.Locate();
+
+                bool classCheck = ctx.HasDeviceClassCheck();
+                bool fanFill = ctx.HasFanFill();
+                bool reorder = ctx.HasReorderHelper();
+
+                Console.WriteLine("GPU_TEMP_CLASS_CHECK=" + (classCheck ? "YES" : "NO"));
+                Console.WriteLine("FAN_RPM_FILL=" + (fanFill ? "YES" : "NO"));
+                Console.WriteLine("GPU_TEMP_REORDER=" + (reorder ? "YES" : "NO"));
+                return (classCheck && fanFill && reorder) ? 0 : 1;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("ERROR: " + ex.Message);
+            return 2;
+        }
+    }
+
+    sealed class Ctx
+    {
+        readonly ModuleDefinition _module;
+        TypeDefinition _frmMain;
+        TypeDefinition _clsMain;
+        TypeDefinition _program;
+        TypeDefinition _sdk;
+        MethodDefinition _getPCParam;
+
+        FieldReference _pSdkField;
+        FieldReference _gputField;
+        FieldReference _fansRpm2Field;
+        FieldReference _devicenameField;
+        FieldReference _sensornameField;
+        FieldReference _sField;
+        FieldReference _kvKeyField;
+
+        MethodReference _getDeviceClass;
+        MethodReference _kvCtor;
+        MethodReference _listAdd;
+        MethodReference _listGetCount;
+        MethodReference _listGetItem;
+        MethodReference _listRemoveAt;
+        MethodReference _listInsert;
+        MethodReference _stringConcat3;
+        MethodReference _stringIndexOf;
+
+        public Ctx(ModuleDefinition module)
+        {
+            _module = module;
+        }
+
+        public void Locate()
+        {
+            _frmMain = _module.Types.First(t => t.FullName == "ComputereMonitor.frmMain");
+            _clsMain = _module.Types.First(t => t.FullName == "ComputereMonitor.ClsMain");
+            _program = _module.Types.First(t => t.FullName == "ComputereMonitor.Program");
+            _sdk = _module.Types.First(t => t.FullName == "CPUIDSDK");
+
+            _getPCParam = _frmMain.Methods.First(m => m.Name == "GetPCParam");
+
+            _pSdkField = _program.Fields.First(f => f.Name == "pSDK");
+            _gputField = _clsMain.Fields.First(f => f.Name == "GPUT");
+            _fansRpm2Field = _clsMain.Fields.First(f => f.Name == "FansRPM2");
+            _getDeviceClass = _sdk.Methods.First(m =>
                 m.Name == "GetDeviceClass" && m.Parameters.Count == 1 &&
                 m.Parameters[0].ParameterType.FullName == "System.Int32");
 
-            const int CLASS_DEVICE_DISPLAY_ADAPTER = 32;
-
-            MethodBody body = getPCParam.Body;
-            ILProcessor il = body.GetILProcessor();
+            var body = _getPCParam.Body;
             var instructions = body.Instructions;
 
-            bool patched = false;
+            for (int idx = 0; idx < instructions.Count; idx++)
+            {
+                var ins = instructions[idx];
+                if (ins.OpCode == OpCodes.Ldfld || ins.OpCode == OpCodes.Ldflda)
+                {
+                    var f = ins.Operand as FieldReference;
+                    if (f == null) continue;
+                    if (f.Name == "devicename" && _devicenameField == null) _devicenameField = f;
+                    else if (f.Name == "sensorname" && _sensornameField == null) _sensornameField = f;
+                    else if (f.Name == "s" && _sField == null) _sField = f;
+                }
+                else if (ins.OpCode == OpCodes.Callvirt || ins.OpCode == OpCodes.Call)
+                {
+                    var m = ins.Operand as MethodReference;
+                    if (m == null) continue;
+                    switch (m.Name)
+                    {
+                        case "Concat" when _stringConcat3 == null && m.Parameters.Count == 3:
+                            _stringConcat3 = m;
+                            break;
+                        case "Add" when _listAdd == null && m.DeclaringType.FullName.StartsWith("System.Collections.Generic.List`1<ComputereMonitor.KeyValue>"):
+                            _listAdd = m;
+                            break;
+                        case "get_Count" when _listGetCount == null && m.DeclaringType.FullName.StartsWith("System.Collections.Generic.List`1<ComputereMonitor.KeyValue>"):
+                            _listGetCount = m;
+                            break;
+                        case "get_Item" when _listGetItem == null && m.DeclaringType.FullName.StartsWith("System.Collections.Generic.List`1<ComputereMonitor.KeyValue>"):
+                            _listGetItem = m;
+                            break;
+                    }
+                }
+                else if (ins.OpCode == OpCodes.Newobj)
+                {
+                    var m = ins.Operand as MethodReference;
+                    if (m != null && m.Name == ".ctor" && m.DeclaringType.FullName == "ComputereMonitor.KeyValue")
+                    {
+                        _kvCtor = m;
+                        _kvKeyField = m.DeclaringType.Resolve().Fields.First(f => f.Name == "Key");
+                    }
+                }
+            }
+
+            if (_devicenameField == null) throw new Exception("devicename field not found");
+            if (_sensornameField == null) throw new Exception("sensorname field not found");
+            if (_sField == null) throw new Exception("s field not found");
+            if (_stringConcat3 == null) throw new Exception("String.Concat(3) not found");
+            if (_listAdd == null) throw new Exception("List<KeyValue>.Add not found");
+            if (_kvCtor == null) throw new Exception("KeyValue ctor not found");
+
+            var listOfKv = _listAdd.DeclaringType;
+            var kvType = _kvCtor.DeclaringType;
+            _listGetCount = _listGetCount ?? MakeListMethod(listOfKv, "get_Count", _module.TypeSystem.Int32);
+            _listGetItem = _listGetItem ?? MakeListMethod(listOfKv, "get_Item", kvType, _module.TypeSystem.Int32);
+            _listRemoveAt = MakeListMethod(listOfKv, "RemoveAt", _module.TypeSystem.Void, _module.TypeSystem.Int32);
+
+            var tParam = listOfKv.Resolve().GenericParameters[0];
+            _listInsert = MakeListMethod(listOfKv, "Insert", _module.TypeSystem.Void, _module.TypeSystem.Int32, tParam);
+
+            var mscorlibScope = _module.TypeSystem.String.Scope;
+            var strCmp = new TypeReference("System", "StringComparison", _module, mscorlibScope) { IsValueType = true };
+            _stringIndexOf = new MethodReference("IndexOf", _module.TypeSystem.Int32, _module.TypeSystem.String) { HasThis = true };
+            _stringIndexOf.Parameters.Add(new ParameterDefinition(_module.TypeSystem.String));
+            _stringIndexOf.Parameters.Add(new ParameterDefinition(strCmp));
+        }
+
+        static MethodReference MakeListMethod(TypeReference declaring, string name, TypeReference ret, params TypeReference[] pars)
+        {
+            var m = new MethodReference(name, ret, declaring) { HasThis = true };
+            foreach (var p in pars) m.Parameters.Add(new ParameterDefinition(p));
+            return m;
+        }
+
+        // ---- Feature 1: GPU temp filter becomes device-class based ----
+
+        public void PatchGpuTempFilter()
+        {
+            var body = _getPCParam.Body;
+            var il = body.GetILProcessor();
+            var instructions = body.Instructions;
+
             for (int idx = 0; idx < instructions.Count; idx++)
             {
                 Instruction cur = instructions[idx];
@@ -70,8 +274,7 @@ class Patcher
 
                 Instruction next2 = instructions[idx + 2];
                 if (next2.OpCode != OpCodes.Ldstr) continue;
-                string str = next2.Operand as string;
-                if (str != "gpu") continue;
+                if ((string)next2.Operand != "gpu") continue;
 
                 Instruction next3 = instructions[idx + 3];
                 if (next3.OpCode != OpCodes.Callvirt) continue;
@@ -89,10 +292,9 @@ class Patcher
                 if (body.Variables.Count < 7)
                     throw new Exception("expected >= 7 locals, got " + body.Variables.Count);
 
-                // local 6 is the device loop counter "i" in the original method
-                Instruction sdkLoad = Instruction.Create(OpCodes.Ldsfld, pSdkField);
+                Instruction sdkLoad = Instruction.Create(OpCodes.Ldsfld, _pSdkField);
                 Instruction devIndex = Instruction.Create(OpCodes.Ldloc, body.Variables[6]);
-                Instruction callClass = Instruction.Create(OpCodes.Callvirt, getDeviceClass);
+                Instruction callClass = Instruction.Create(OpCodes.Callvirt, _getDeviceClass);
                 Instruction constClass = Instruction.Create(OpCodes.Ldc_I4, CLASS_DEVICE_DISPLAY_ADAPTER);
                 Instruction ceq = Instruction.Create(OpCodes.Ceq);
 
@@ -102,26 +304,212 @@ class Patcher
                 il.InsertBefore(cur, constClass);
                 il.InsertBefore(cur, ceq);
 
-                // remove: ldloc.0; ldfld sensorname; callvirt ToLower; ldstr "gpu"; callvirt Contains
                 il.Remove(ld);
                 il.Remove(cur);
                 il.Remove(next);
                 il.Remove(next2);
                 il.Remove(next3);
-
-                patched = true;
-                break;
+                return;
             }
+            throw new Exception("GPU temperature filter not found (already patched?)");
+        }
 
-            if (!patched)
+        // ---- Feature 2: populate FansRPM2 in the FAN (12288) sensor loop ----
+
+        public void PatchFanFill()
+        {
+            var body = _getPCParam.Body;
+            var il = body.GetILProcessor();
+            var instructions = body.Instructions;
+
+            for (int idx = 0; idx < instructions.Count - 1; idx++)
             {
-                Console.Error.WriteLine("TEMP GPU filter not found");
-                return 2;
-            }
+                Instruction cur = instructions[idx];
+                if (cur.OpCode != OpCodes.Ldc_I4 || (int)cur.Operand != SENSOR_CLASS_FAN) continue;
+                Instruction call = instructions[idx + 1];
+                if (call.OpCode != OpCodes.Callvirt) continue;
+                MethodReference m = call.Operand as MethodReference;
+                if (m == null || m.Name != "GetNumberOfSensors") continue;
 
-            module.Write(output);
-            Console.WriteLine("Patched OK: " + output);
-            return 0;
+                // this is the FAN section; scan forward until the next sensor class (61440)
+                for (int k = idx; k < instructions.Count; k++)
+                {
+                    Instruction cand = instructions[k];
+                    if (cand.OpCode == OpCodes.Ldc_I4 && k != idx && ((int)cand.Operand == 61440)) break;
+                    if (cand.OpCode != OpCodes.Stfld) continue;
+                    FieldReference f = cand.Operand as FieldReference;
+                    if (f == null || f.Name != "s") continue;
+
+                    Instruction prev = instructions[k - 1];
+                    if (prev.OpCode != OpCodes.Call) continue;
+                    MethodReference pm = prev.Operand as MethodReference;
+                    if (pm == null || pm.Name != "ToString") continue;
+
+                    // inject: FansRPM2.Add(new KeyValue(devicename + "_" + sensorname, s))
+                    Instruction[] block =
+                    {
+                        Instruction.Create(OpCodes.Ldsfld, _fansRpm2Field),
+                        Instruction.Create(OpCodes.Ldloc_0),
+                        Instruction.Create(OpCodes.Ldfld, _devicenameField),
+                        Instruction.Create(OpCodes.Ldstr, "_"),
+                        Instruction.Create(OpCodes.Ldloc_0),
+                        Instruction.Create(OpCodes.Ldfld, _sensornameField),
+                        Instruction.Create(OpCodes.Call, _stringConcat3),
+                        Instruction.Create(OpCodes.Ldloc_0),
+                        Instruction.Create(OpCodes.Ldfld, _sField),
+                        Instruction.Create(OpCodes.Newobj, _kvCtor),
+                        Instruction.Create(OpCodes.Callvirt, _listAdd),
+                    };
+                    Instruction after = instructions[k + 1];
+                    foreach (var ins in block) il.InsertBefore(after, ins);
+                    return;
+                }
+            }
+            throw new Exception("fan sensor loop not found");
+        }
+
+        // ---- Feature 3: reorder GPUT so the preferred sensor drives the display ----
+
+        public void AddReorderHelper()
+        {
+            if (_frmMain.Methods.Any(m => m.Name == "ReorderGPUTemp")) return;
+
+            var helper = new MethodDefinition("ReorderGPUTemp",
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+                _module.TypeSystem.Void);
+            helper.Parameters.Add(new ParameterDefinition("preferred", ParameterAttributes.None, _module.TypeSystem.String));
+
+            var body = new MethodBody(helper);
+            helper.Body = body;
+            body.InitLocals = true;
+            body.MaxStackSize = 5;
+
+            var locI = new VariableDefinition(_module.TypeSystem.Int32);
+            var locItem = new VariableDefinition(_kvCtor.DeclaringType);
+            body.Variables.Add(locI);
+            body.Variables.Add(locItem);
+
+            var il = body.GetILProcessor();
+
+            Instruction lHave = Instruction.Create(OpCodes.Nop);
+            Instruction lTop = Instruction.Create(OpCodes.Nop);
+            Instruction lNext = Instruction.Create(OpCodes.Nop);
+            Instruction lCond = Instruction.Create(OpCodes.Nop);
+
+            // if (GPUT == null) return;
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _gputField));
+            il.Append(Instruction.Create(OpCodes.Brtrue, lHave));
+            il.Append(Instruction.Create(OpCodes.Ret));
+
+            // int i = 0;
+            il.Append(lHave);
+            il.Append(Instruction.Create(OpCodes.Ldc_I4_0));
+            il.Append(Instruction.Create(OpCodes.Stloc, locI));
+            il.Append(Instruction.Create(OpCodes.Br, lCond));
+
+            // loop top: match Key.IndexOf(preferred, OrdinalIgnoreCase) >= 0
+            il.Append(lTop);
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _gputField));
+            il.Append(Instruction.Create(OpCodes.Ldloc, locI));
+            il.Append(Instruction.Create(OpCodes.Callvirt, _listGetItem));
+            il.Append(Instruction.Create(OpCodes.Ldfld, _kvKeyField));
+            il.Append(Instruction.Create(OpCodes.Ldarg_0));
+            il.Append(Instruction.Create(OpCodes.Ldc_I4_S, (sbyte)5)); // StringComparison.OrdinalIgnoreCase
+            il.Append(Instruction.Create(OpCodes.Callvirt, _stringIndexOf));
+            il.Append(Instruction.Create(OpCodes.Ldc_I4_0));
+            il.Append(Instruction.Create(OpCodes.Blt, lNext));
+
+            // item = GPUT[i]; GPUT.RemoveAt(i); GPUT.Insert(0, item); return;
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _gputField));
+            il.Append(Instruction.Create(OpCodes.Ldloc, locI));
+            il.Append(Instruction.Create(OpCodes.Callvirt, _listGetItem));
+            il.Append(Instruction.Create(OpCodes.Stloc, locItem));
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _gputField));
+            il.Append(Instruction.Create(OpCodes.Ldloc, locI));
+            il.Append(Instruction.Create(OpCodes.Callvirt, _listRemoveAt));
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _gputField));
+            il.Append(Instruction.Create(OpCodes.Ldc_I4_0));
+            il.Append(Instruction.Create(OpCodes.Ldloc, locItem));
+            il.Append(Instruction.Create(OpCodes.Callvirt, _listInsert));
+            il.Append(Instruction.Create(OpCodes.Ret));
+
+            // i++;
+            il.Append(lNext);
+            il.Append(Instruction.Create(OpCodes.Ldloc, locI));
+            il.Append(Instruction.Create(OpCodes.Ldc_I4_1));
+            il.Append(Instruction.Create(OpCodes.Add));
+            il.Append(Instruction.Create(OpCodes.Stloc, locI));
+
+            // while (i < GPUT.Count)
+            il.Append(lCond);
+            il.Append(Instruction.Create(OpCodes.Ldloc, locI));
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _gputField));
+            il.Append(Instruction.Create(OpCodes.Callvirt, _listGetCount));
+            il.Append(Instruction.Create(OpCodes.Blt, lTop));
+            il.Append(Instruction.Create(OpCodes.Ret));
+
+            _frmMain.Methods.Add(helper);
+            _reorderHelper = helper;
+        }
+
+        MethodDefinition _reorderHelper;
+
+        public void InjectReorderCall(string sensor)
+        {
+            var body = _getPCParam.Body;
+            var il = body.GetILProcessor();
+
+            Instruction tryStart = body.ExceptionHandlers.Select(h => h.TryStart).FirstOrDefault();
+            if (tryStart == null) throw new Exception("no try block found in GetPCParam");
+
+            Instruction ldstr = Instruction.Create(OpCodes.Ldstr, sensor);
+            Instruction call = Instruction.Create(OpCodes.Call, _reorderHelper);
+            il.InsertBefore(tryStart, ldstr);
+            il.InsertBefore(tryStart, call);
+        }
+
+        // ---- Branch/offset safety: expand then re-shrink macros after edits ----
+
+        public void FinalizeBody()
+        {
+            var body = _getPCParam.Body;
+            body.SimplifyMacros();
+            body.OptimizeMacros();
+        }
+
+        // ---- Check mode ----
+
+        public bool HasDeviceClassCheck()
+        {
+            var instructions = _getPCParam.Body.Instructions;
+            for (int idx = 0; idx < instructions.Count - 2; idx++)
+            {
+                var a = instructions[idx];
+                if (a.OpCode != OpCodes.Callvirt) continue;
+                var m = a.Operand as MethodReference;
+                if (m == null || m.Name != "GetDeviceClass") continue;
+                var b = instructions[idx + 1];
+                bool classConst = (b.OpCode == OpCodes.Ldc_I4 && (int)b.Operand == CLASS_DEVICE_DISPLAY_ADAPTER)
+                    || (b.OpCode == OpCodes.Ldc_I4_S && (sbyte)b.Operand == CLASS_DEVICE_DISPLAY_ADAPTER);
+                if (!classConst) continue;
+                var c = instructions[idx + 2];
+                if (c.OpCode == OpCodes.Ceq) return true;
+            }
+            return false;
+        }
+
+        public bool HasFanFill()
+        {
+            return _getPCParam.Body.Instructions.Any(i =>
+                i.OpCode == OpCodes.Ldsfld && (i.Operand as FieldReference)?.Name == "FansRPM2");
+        }
+
+        public bool HasReorderHelper()
+        {
+            bool helperExists = _frmMain.Methods.Any(m => m.Name == "ReorderGPUTemp");
+            bool callInjected = _getPCParam.Body.Instructions.Any(i =>
+                i.OpCode == OpCodes.Call && (i.Operand as MethodReference)?.Name == "ReorderGPUTemp");
+            return helperExists && callInjected;
         }
     }
 }

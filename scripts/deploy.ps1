@@ -58,6 +58,8 @@ $p = Start-Process -FilePath $VerifyExe -ArgumentList "`"$PatchedExe`" `"$verify
 W "verify exit=$($p.ExitCode)"
 
 $ok = $false
+$okFan = $false
+$gput0 = ""
 if (Test-Path $verifyResult) {
     $content = Get-Content -Path $verifyResult -Raw -Encoding UTF8
     if ($content -match "GPUT\.Count=(\d+)") {
@@ -65,10 +67,21 @@ if (Test-Path $verifyResult) {
         W "GPUT.Count=$count"
         if ($count -gt 0) { $ok = $true }
     }
+    if ($content -match "FansRPM2\.Count=(\d+)") {
+        $fcount = [int]$Matches[1]
+        W "FansRPM2.Count=$fcount"
+        if ($fcount -gt 0) { $okFan = $true }
+    }
+    if ($content -match "GPUT\[0\] sensor = (.+)") {
+        $gput0 = $Matches[1]
+        W "GPUT[0] sensor=$gput0"
+    }
     foreach ($line in (Get-Content -Path $verifyResult -Encoding UTF8)) { W "  VERIFY: $line" }
 } else {
     W "verify_result.txt missing"
 }
+
+$ok = $ok -and $okFan
 
 if ($ok) {
     if (-not (Test-Path $backup)) {
