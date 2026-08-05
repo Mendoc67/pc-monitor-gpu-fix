@@ -46,15 +46,21 @@ if (Program.pSDK.GetDeviceClass(i) != 32)
     continue;
 ```
 
-### 2. Fan RPM dropdown is filled
+### 2. Fan RPM dropdown is filled and visible
 
 `ClsMain.FansRPM2` is created but never populated anywhere in `GetPCParam`, so
-the app's fan-selection dropdown (`cmbValue2`) is always empty. The patcher
-injects one line inside the SDK fan-sensor (class `12288`) loop:
+the app's fan-selection dropdown is always empty. The patcher injects one line
+inside the SDK fan-sensor (class `12288`) loop:
 
 ```csharp
 FansRPM2.Add(new KeyValue(devicename + "_" + sensorname, s));
 ```
+
+This app version also never places the fan combo box (`ClsMain.cmbValue2`) on
+the window at all, so the patcher additionally adds it to the main panel after
+`InitializeComponent` (positioned under the GPU temperature value) so the
+existing display logic can drive it. On this system it lists the
+motherboard/CPU fans and the GPU fan with live RPM.
 
 ### 3. Which GPU sensor is shown is selectable
 
@@ -195,8 +201,9 @@ Start-ScheduledTask -TaskName "PC Monitor"
   list so the `Global` (edge) sensor is at index 0; use `--sensor HotSpot` for
   the hot-spot temperature instead. Without the reorder the SDK's
   first-reported sensor (`Memory` junction on the RX 7800 XT) is shown.
-- The fan selection dropdown now lists the CPU/motherboard/GPU fans that the
-  SDK reports (the RX 7800 XT fan usually idles at 0 RPM).
+- The fan dropdown is added to the window (under the GPU temperature) and now
+  lists the CPU/motherboard/GPU fans the SDK reports with live RPM (the RX
+  7800 XT fan usually idles at 0 RPM).
 - Patch at your own risk. Verify the SHA-256 of your backup afterwards and use
   `scripts\restore.ps1` or reinstall the app to restore if needed.
 - This was tested against PC Monitor built against CPUID SDK, on a system with

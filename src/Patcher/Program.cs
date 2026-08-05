@@ -79,7 +79,11 @@ class Patcher
                 ctx.Locate();
 
                 ctx.PatchGpuTempFilter();
-                if (fanFix) ctx.PatchFanFill();
+                if (fanFix)
+                {
+                    ctx.PatchFanFill();
+                    ctx.PatchVisibleFanCombo();
+                }
                 if (reorder && !string.Equals(sensor, "none", StringComparison.OrdinalIgnoreCase))
                 {
                     ctx.AddReorderHelper();
@@ -111,11 +115,13 @@ class Patcher
                 bool classCheck = ctx.HasDeviceClassCheck();
                 bool fanFill = ctx.HasFanFill();
                 bool reorder = ctx.HasReorderHelper();
+                bool visibleFan = ctx.HasVisibleFanCombo();
 
                 Console.WriteLine("GPU_TEMP_CLASS_CHECK=" + (classCheck ? "YES" : "NO"));
                 Console.WriteLine("FAN_RPM_FILL=" + (fanFill ? "YES" : "NO"));
                 Console.WriteLine("GPU_TEMP_REORDER=" + (reorder ? "YES" : "NO"));
-                return (classCheck && fanFill && reorder) ? 0 : 1;
+                Console.WriteLine("VISIBLE_FAN_COMBO=" + (visibleFan ? "YES" : "NO"));
+                return (classCheck && fanFill && reorder && visibleFan) ? 0 : 1;
             }
         }
         catch (Exception ex)
@@ -137,6 +143,8 @@ class Patcher
         FieldReference _pSdkField;
         FieldReference _gputField;
         FieldReference _fansRpm2Field;
+        FieldReference _cmbValue2Field;
+        FieldReference _panel8Field;
         FieldReference _devicenameField;
         FieldReference _sensornameField;
         FieldReference _sField;
@@ -169,6 +177,8 @@ class Patcher
             _pSdkField = _program.Fields.First(f => f.Name == "pSDK");
             _gputField = _clsMain.Fields.First(f => f.Name == "GPUT");
             _fansRpm2Field = _clsMain.Fields.First(f => f.Name == "FansRPM2");
+            _cmbValue2Field = _clsMain.Fields.First(f => f.Name == "cmbValue2");
+            _panel8Field = _frmMain.Fields.First(f => f.Name == "panel8");
             _getDeviceClass = _sdk.Methods.First(m =>
                 m.Name == "GetDeviceClass" && m.Parameters.Count == 1 &&
                 m.Parameters[0].ParameterType.FullName == "System.Int32");
@@ -246,6 +256,19 @@ class Patcher
             var m = new MethodReference(name, ret, declaring) { HasThis = true };
             foreach (var p in pars) m.Parameters.Add(new ParameterDefinition(p));
             return m;
+        }
+
+        static MethodReference FindInitRef(MethodDefinition init, string name, Func<MethodReference, bool> extra)
+        {
+            foreach (var ins in init.Body.Instructions)
+            {
+                if (ins.OpCode != OpCodes.Callvirt && ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Newobj) continue;
+                var m = ins.Operand as MethodReference;
+                if (m == null || m.Name != name) continue;
+                if (extra != null && !extra(m)) continue;
+                return m;
+            }
+            return null;
         }
 
         // ---- Feature 1: GPU temp filter becomes device-class based ----
@@ -366,6 +389,77 @@ class Patcher
                 }
             }
             throw new Exception("fan sensor loop not found");
+        }
+
+        // ---- Feature 2b: make the fan dropdown actually visible ----
+
+        public void PatchVisibleFanCombo()
+        {
+            var ctor = _frmMain.Methods.First(m => m.IsConstructor && !m.IsStatic);
+            var body = ctor.Body;
+            var instructions = body.Instructions;
+
+            int icIndex = -1;
+            for (int idx = 0; idx < instructions.Count; idx++)
+            {
+                var ins = instructions[idx];
+                if (ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) continue;
+                var m = ins.Operand as MethodReference;
+                if (m != null && m.Name == "InitializeComponent") { icIndex = idx; break; }
+            }
+            if (icIndex < 0) throw new Exception("InitializeComponent call not found in ctor");
+
+            // The app creates ClsMain.cmbValue2 but never adds it to a visible
+            // panel. Place it under the GPU temperature value (lab_Value2 at
+            // 375,527) and add it to the main panel so the existing display
+            // logic in GetPCParam can drive it.
+            //
+            // Framework method refs are CLONED from InitializeComponent's own
+            // IL (hand-built references do not bind at runtime).
+            var initCall = instructions[icIndex];
+            var initMethod = (initCall.Operand as MethodReference)?.Resolve();
+            if (initMethod == null) throw new Exception("cannot resolve InitializeComponent");
+
+            var pointCtor = FindInitRef(initMethod, ".ctor", m => m.DeclaringType.FullName == "System.Drawing.Point");
+            var sizeCtor = FindInitRef(initMethod, ".ctor", m => m.DeclaringType.FullName == "System.Drawing.Size");
+            var setLocation = FindInitRef(initMethod, "set_Location", m => m.DeclaringType.FullName == "System.Windows.Forms.Control");
+            var setSize = FindInitRef(initMethod, "set_Size", m => m.DeclaringType.FullName == "System.Windows.Forms.Control");
+            var getControls = FindInitRef(initMethod, "get_Controls", m => m.DeclaringType.FullName == "System.Windows.Forms.Control");
+            var addControl = FindInitRef(initMethod, "Add", m => m.DeclaringType.FullName == "System.Windows.Forms.Control/ControlCollection");
+            if (pointCtor == null || sizeCtor == null || setLocation == null || setSize == null ||
+                getControls == null || addControl == null)
+                throw new Exception("could not find WinForms method refs in InitializeComponent");
+
+            Instruction[] block =
+            {
+                // cmbValue2.Location = new Point(375, 570);
+                Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field),
+                Instruction.Create(OpCodes.Ldc_I4, 375),
+                Instruction.Create(OpCodes.Ldc_I4, 570),
+                Instruction.Create(OpCodes.Newobj, pointCtor),
+                Instruction.Create(OpCodes.Callvirt, setLocation),
+
+                // cmbValue2.Size = new Size(200, 23);
+                Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field),
+                Instruction.Create(OpCodes.Ldc_I4, 200),
+                Instruction.Create(OpCodes.Ldc_I4, 23),
+                Instruction.Create(OpCodes.Newobj, sizeCtor),
+                Instruction.Create(OpCodes.Callvirt, setSize),
+
+                // panel8.Controls.Add(cmbValue2);
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldfld, _panel8Field),
+                Instruction.Create(OpCodes.Callvirt, getControls),
+                Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field),
+                Instruction.Create(OpCodes.Callvirt, addControl),
+            };
+
+            var il = body.GetILProcessor();
+            var after = instructions[icIndex + 1];
+            foreach (var ins in block) il.InsertBefore(after, ins);
+
+            body.SimplifyMacros();
+            body.OptimizeMacros();
         }
 
         // ---- Feature 3: reorder GPUT so the preferred sensor drives the display ----
@@ -502,6 +596,14 @@ class Patcher
         {
             return _getPCParam.Body.Instructions.Any(i =>
                 i.OpCode == OpCodes.Ldsfld && (i.Operand as FieldReference)?.Name == "FansRPM2");
+        }
+
+        public bool HasVisibleFanCombo()
+        {
+            var ctor = _frmMain.Methods.FirstOrDefault(m => m.IsConstructor && !m.IsStatic);
+            if (ctor == null) return false;
+            return ctor.Body.Instructions.Any(i =>
+                i.OpCode == OpCodes.Ldsfld && (i.Operand as FieldReference)?.Name == "cmbValue2");
         }
 
         public bool HasReorderHelper()
