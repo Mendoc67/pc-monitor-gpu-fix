@@ -5,6 +5,9 @@ obj/
 *.user
 .vs/
 
+# Unrelated node leftovers
+node_modules/
+
 # Machine-generated results
 verify_result.txt
 deploy_result.txt

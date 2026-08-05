@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
@@ -25,6 +26,18 @@ class Patcher
 {
     const int CLASS_DEVICE_DISPLAY_ADAPTER = 32;
     const int SENSOR_CLASS_FAN = 12288;
+
+    static DefaultAssemblyResolver MakeResolver()
+    {
+        var resolver = new DefaultAssemblyResolver();
+        string gac = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            @"Microsoft.NET\assembly\GAC_MSIL\System.Windows.Forms");
+        if (Directory.Exists(gac))
+        {
+            foreach (var d in Directory.GetDirectories(gac)) resolver.AddSearchDirectory(d);
+        }
+        return resolver;
+    }
 
     static int Main(string[] args)
     {
@@ -72,7 +85,7 @@ class Patcher
             {
                 ReadSymbols = false,
                 InMemory = true,
-                AssemblyResolver = new DefaultAssemblyResolver()
+                AssemblyResolver = MakeResolver()
             }))
             {
                 var ctx = new Ctx(module);
@@ -83,12 +96,14 @@ class Patcher
                 {
                     ctx.PatchFanFill();
                     ctx.PatchVisibleFanCombo();
+                    ctx.PatchShowCmbCall();
                 }
                 if (reorder && !string.Equals(sensor, "none", StringComparison.OrdinalIgnoreCase))
                 {
                     ctx.AddReorderHelper();
                     ctx.InjectReorderCall(sensor);
                 }
+                ctx.PatchResizeLayoutFix();
 
                 ctx.FinalizeBody();
                 module.Write(output);
@@ -98,7 +113,7 @@ class Patcher
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine("ERROR: " + ex.Message);
+            Console.Error.WriteLine("ERROR: " + ex);
             return 3;
         }
     }
@@ -107,7 +122,7 @@ class Patcher
     {
         try
         {
-            using (ModuleDefinition module = ModuleDefinition.ReadModule(exe, new ReaderParameters { ReadSymbols = false, InMemory = true, AssemblyResolver = new DefaultAssemblyResolver() }))
+            using (ModuleDefinition module = ModuleDefinition.ReadModule(exe, new ReaderParameters { ReadSymbols = false, InMemory = true, AssemblyResolver = MakeResolver() }))
             {
                 var ctx = new Ctx(module);
                 ctx.Locate();
@@ -116,12 +131,18 @@ class Patcher
                 bool fanFill = ctx.HasFanFill();
                 bool reorder = ctx.HasReorderHelper();
                 bool visibleFan = ctx.HasVisibleFanCombo();
+                bool showCmb = ctx.HasShowCmbCall();
+                bool layoutFix = ctx.HasResizeLayoutFix();
+                bool fanHandler = ctx.HasFanCmbHandler();
 
                 Console.WriteLine("GPU_TEMP_CLASS_CHECK=" + (classCheck ? "YES" : "NO"));
                 Console.WriteLine("FAN_RPM_FILL=" + (fanFill ? "YES" : "NO"));
                 Console.WriteLine("GPU_TEMP_REORDER=" + (reorder ? "YES" : "NO"));
                 Console.WriteLine("VISIBLE_FAN_COMBO=" + (visibleFan ? "YES" : "NO"));
-                return (classCheck && fanFill && reorder && visibleFan) ? 0 : 1;
+                Console.WriteLine("FAN_CMB_POPULATE=" + (showCmb ? "YES" : "NO"));
+                Console.WriteLine("RESIZE_LAYOUT_FIX=" + (layoutFix ? "YES" : "NO"));
+                Console.WriteLine("FAN_CMB_HANDLER=" + (fanHandler ? "YES" : "NO"));
+                return (classCheck && fanFill && reorder && visibleFan && showCmb && layoutFix && fanHandler) ? 0 : 1;
             }
         }
         catch (Exception ex)
@@ -145,6 +166,11 @@ class Patcher
         FieldReference _fansRpm2Field;
         FieldReference _cmbValue2Field;
         FieldReference _panel8Field;
+        FieldReference _labValue1Field;
+        FieldReference _labValue2Field;
+        FieldReference _fansSelectIndexField;
+        FieldReference _fansSelectNameField;
+        FieldReference _iniPathField;
         FieldReference _devicenameField;
         FieldReference _sensornameField;
         FieldReference _sField;
@@ -160,6 +186,27 @@ class Patcher
         MethodReference _stringConcat3;
         MethodReference _stringIndexOf;
 
+        MethodReference _pointCtor;
+        MethodReference _sizeCtor;
+        MethodReference _setLocation;
+        MethodReference _setSize;
+        MethodReference _getControls;
+        MethodReference _addControl;
+        MethodReference _eventHandlerCtor;
+        MethodReference _addSelectedIndexChanged;
+        MethodReference _getSelectedIndex;
+        MethodReference _ctrlGetText;
+        MethodReference _writeString;
+        MethodReference _ctrlGetWidth;
+        MethodReference _ctrlGetHeight;
+        MethodReference _ctrlGetLeft;
+        MethodReference _ctrlGetBottom;
+        TypeReference _eventArgsType;
+
+        MethodDefinition _showCmb;
+        MethodDefinition _fanCmbHandler;
+        MethodDefinition _resize;
+
         public Ctx(ModuleDefinition module)
         {
             _module = module;
@@ -173,12 +220,19 @@ class Patcher
             _sdk = _module.Types.First(t => t.FullName == "CPUIDSDK");
 
             _getPCParam = _frmMain.Methods.First(m => m.Name == "GetPCParam");
+            _showCmb = _frmMain.Methods.First(m => m.Name == "ShowCmb");
+            _resize = _frmMain.Methods.First(m => m.Name == "frmMain_Resize");
 
             _pSdkField = _program.Fields.First(f => f.Name == "pSDK");
             _gputField = _clsMain.Fields.First(f => f.Name == "GPUT");
             _fansRpm2Field = _clsMain.Fields.First(f => f.Name == "FansRPM2");
             _cmbValue2Field = _clsMain.Fields.First(f => f.Name == "cmbValue2");
             _panel8Field = _frmMain.Fields.First(f => f.Name == "panel8");
+            _labValue1Field = _frmMain.Fields.First(f => f.Name == "lab_Value1");
+            _labValue2Field = _frmMain.Fields.First(f => f.Name == "lab_Value2");
+            _fansSelectIndexField = _frmMain.Fields.First(f => f.Name == "FansSelectIndex");
+            _fansSelectNameField = _clsMain.Fields.First(f => f.Name == "FANSSelectName");
+            _iniPathField = _clsMain.Fields.First(f => f.Name == "iniPath");
             _getDeviceClass = _sdk.Methods.First(m =>
                 m.Name == "GetDeviceClass" && m.Parameters.Count == 1 &&
                 m.Parameters[0].ParameterType.FullName == "System.Int32");
@@ -249,6 +303,67 @@ class Patcher
             _stringIndexOf = new MethodReference("IndexOf", _module.TypeSystem.Int32, _module.TypeSystem.String) { HasThis = true };
             _stringIndexOf.Parameters.Add(new ParameterDefinition(_module.TypeSystem.String));
             _stringIndexOf.Parameters.Add(new ParameterDefinition(strCmp));
+
+            ResolveWinFormsRefs();
+        }
+
+        /// <summary>
+        /// Locates WinForms method references. Everything possible is CLONED
+        /// from the assembly's own IL (hand-built references do not bind at
+        /// runtime, e.g. "Method not found: Control.get_Controls()"). The
+        /// Control size/position getters (get_Width, get_Left, ...) are not
+        /// used anywhere in the app, so those are imported from the resolved
+        /// System.Windows.Forms 4.0 assembly instead.
+        /// </summary>
+        void ResolveWinFormsRefs()
+        {
+            var initMethod = _frmMain.Methods.First(m => m.Name == "InitializeComponent");
+
+            _pointCtor = FindInitRef(initMethod, ".ctor", m => m.DeclaringType.FullName == "System.Drawing.Point");
+            _sizeCtor = FindInitRef(initMethod, ".ctor", m => m.DeclaringType.FullName == "System.Drawing.Size");
+            _setLocation = FindInitRef(initMethod, "set_Location", m => m.DeclaringType.FullName == "System.Windows.Forms.Control");
+            _setSize = FindInitRef(initMethod, "set_Size", m => m.DeclaringType.FullName == "System.Windows.Forms.Control");
+            _getControls = FindInitRef(initMethod, "get_Controls", m => m.DeclaringType.FullName == "System.Windows.Forms.Control");
+            _addControl = FindInitRef(initMethod, "Add", m => m.DeclaringType.FullName == "System.Windows.Forms.Control/ControlCollection");
+            _addSelectedIndexChanged = FindInitRef(initMethod, "add_SelectedIndexChanged", m => m.DeclaringType.FullName == "System.Windows.Forms.ComboBox");
+            _eventHandlerCtor = FindInitRef(initMethod, ".ctor", m => m.DeclaringType.FullName == "System.EventHandler");
+
+            if (_pointCtor == null || _sizeCtor == null || _setLocation == null || _setSize == null ||
+                _getControls == null || _addControl == null || _addSelectedIndexChanged == null ||
+                _eventHandlerCtor == null)
+                throw new Exception("could not find WinForms method refs in InitializeComponent");
+
+            var cmbShowModeSel = _frmMain.Methods.First(m => m.Name == "cmb_ShowMode_SelectedIndexChanged");
+            _getSelectedIndex = cmbShowModeSel.Body.Instructions
+                .Select(i => i.Operand as MethodReference)
+                .First(m => m != null && m.Name == "get_SelectedIndex" &&
+                    m.DeclaringType.FullName == "System.Windows.Forms.ListControl");
+            _writeString = cmbShowModeSel.Body.Instructions
+                .Select(i => i.Operand as MethodReference)
+                .First(m => m != null && m.Name == "writeString" && m.DeclaringType.Name == "IniFunc");
+            _eventArgsType = cmbShowModeSel.Parameters[1].ParameterType;
+
+            var controlType = _setLocation.DeclaringType.Resolve();
+            if (controlType == null) throw new Exception("cannot resolve System.Windows.Forms.Control");
+            _ctrlGetWidth = ImportControlGetter(controlType, "Width");
+            _ctrlGetHeight = ImportControlGetter(controlType, "Height");
+            _ctrlGetLeft = ImportControlGetter(controlType, "Left");
+            _ctrlGetBottom = ImportControlGetter(controlType, "Bottom");
+
+            var comboType = _addSelectedIndexChanged.DeclaringType.Resolve();
+            if (comboType == null) throw new Exception("cannot resolve System.Windows.Forms.ComboBox");
+            var textProp = comboType.Properties.FirstOrDefault(p => p.Name == "Text");
+            if (textProp == null || textProp.GetMethod == null)
+                throw new Exception("System.Windows.Forms.ComboBox.get_Text property not found");
+            _ctrlGetText = _module.ImportReference(textProp.GetMethod);
+        }
+
+        MethodReference ImportControlGetter(TypeDefinition controlType, string propName)
+        {
+            var prop = controlType.Properties.FirstOrDefault(p => p.Name == propName);
+            if (prop == null || prop.GetMethod == null)
+                throw new Exception("System.Windows.Forms.Control." + propName + " property not found");
+            return _module.ImportReference(prop.GetMethod);
         }
 
         static MethodReference MakeListMethod(TypeReference declaring, string name, TypeReference ret, params TypeReference[] pars)
@@ -409,54 +524,192 @@ class Patcher
             }
             if (icIndex < 0) throw new Exception("InitializeComponent call not found in ctor");
 
-            // The app creates ClsMain.cmbValue2 but never adds it to a visible
-            // panel. Place it under the GPU temperature value (lab_Value2 at
-            // 375,527) and add it to the main panel so the existing display
-            // logic in GetPCParam can drive it.
-            //
-            // Framework method refs are CLONED from InitializeComponent's own
-            // IL (hand-built references do not bind at runtime).
-            var initCall = instructions[icIndex];
-            var initMethod = (initCall.Operand as MethodReference)?.Resolve();
-            if (initMethod == null) throw new Exception("cannot resolve InitializeComponent");
-
-            var pointCtor = FindInitRef(initMethod, ".ctor", m => m.DeclaringType.FullName == "System.Drawing.Point");
-            var sizeCtor = FindInitRef(initMethod, ".ctor", m => m.DeclaringType.FullName == "System.Drawing.Size");
-            var setLocation = FindInitRef(initMethod, "set_Location", m => m.DeclaringType.FullName == "System.Windows.Forms.Control");
-            var setSize = FindInitRef(initMethod, "set_Size", m => m.DeclaringType.FullName == "System.Windows.Forms.Control");
-            var getControls = FindInitRef(initMethod, "get_Controls", m => m.DeclaringType.FullName == "System.Windows.Forms.Control");
-            var addControl = FindInitRef(initMethod, "Add", m => m.DeclaringType.FullName == "System.Windows.Forms.Control/ControlCollection");
-            if (pointCtor == null || sizeCtor == null || setLocation == null || setSize == null ||
-                getControls == null || addControl == null)
-                throw new Exception("could not find WinForms method refs in InitializeComponent");
+            AddFanCmbHandler();
 
             Instruction[] block =
             {
-                // cmbValue2.Location = new Point(375, 570);
+                // cmbValue2.Location = new Point(lab_Value2.Left, lab_Value2.Bottom + 6);
                 Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field),
-                Instruction.Create(OpCodes.Ldc_I4, 375),
-                Instruction.Create(OpCodes.Ldc_I4, 570),
-                Instruction.Create(OpCodes.Newobj, pointCtor),
-                Instruction.Create(OpCodes.Callvirt, setLocation),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldfld, _labValue2Field),
+                Instruction.Create(OpCodes.Callvirt, _ctrlGetLeft),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldfld, _labValue2Field),
+                Instruction.Create(OpCodes.Callvirt, _ctrlGetBottom),
+                Instruction.Create(OpCodes.Ldc_I4, 6),
+                Instruction.Create(OpCodes.Add),
+                Instruction.Create(OpCodes.Newobj, _pointCtor),
+                Instruction.Create(OpCodes.Callvirt, _setLocation),
 
                 // cmbValue2.Size = new Size(200, 23);
                 Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field),
                 Instruction.Create(OpCodes.Ldc_I4, 200),
                 Instruction.Create(OpCodes.Ldc_I4, 23),
-                Instruction.Create(OpCodes.Newobj, sizeCtor),
-                Instruction.Create(OpCodes.Callvirt, setSize),
+                Instruction.Create(OpCodes.Newobj, _sizeCtor),
+                Instruction.Create(OpCodes.Callvirt, _setSize),
 
                 // panel8.Controls.Add(cmbValue2);
                 Instruction.Create(OpCodes.Ldarg_0),
                 Instruction.Create(OpCodes.Ldfld, _panel8Field),
-                Instruction.Create(OpCodes.Callvirt, getControls),
+                Instruction.Create(OpCodes.Callvirt, _getControls),
                 Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field),
-                Instruction.Create(OpCodes.Callvirt, addControl),
+                Instruction.Create(OpCodes.Callvirt, _addControl),
+
+                // cmbValue2.SelectedIndexChanged += new EventHandler(FanCmb_SelectedIndexChanged);
+                Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldftn, _fanCmbHandler),
+                Instruction.Create(OpCodes.Newobj, _eventHandlerCtor),
+                Instruction.Create(OpCodes.Callvirt, _addSelectedIndexChanged),
             };
 
             var il = body.GetILProcessor();
             var after = instructions[icIndex + 1];
             foreach (var ins in block) il.InsertBefore(after, ins);
+
+            body.SimplifyMacros();
+            body.OptimizeMacros();
+        }
+
+        // ---- Feature 2c: keep FansSelectIndex in sync when the user picks a fan ----
+
+        public void AddFanCmbHandler()
+        {
+            if (_fanCmbHandler != null) return;
+
+            var handler = new MethodDefinition("FanCmb_SelectedIndexChanged",
+                MethodAttributes.Private | MethodAttributes.HideBySig, _module.TypeSystem.Void);
+            handler.Parameters.Add(new ParameterDefinition("sender", ParameterAttributes.None, _module.TypeSystem.Object));
+            handler.Parameters.Add(new ParameterDefinition("e", ParameterAttributes.None, _eventArgsType));
+
+            var body = new MethodBody(handler);
+            handler.Body = body;
+            body.InitLocals = true;
+            body.MaxStackSize = 4;
+            var il = body.GetILProcessor();
+            // FansSelectIndex = ClsMain.cmbValue2.SelectedIndex;
+            il.Append(Instruction.Create(OpCodes.Ldarg_0));
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field));
+            il.Append(Instruction.Create(OpCodes.Callvirt, _getSelectedIndex));
+            il.Append(Instruction.Create(OpCodes.Stfld, _fansSelectIndexField));
+
+            // if (cmbValue2.SelectedIndex >= 0)  -- a "clear" sets it to -1; must not wipe the ini value
+            var ret = Instruction.Create(OpCodes.Ret);
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field));
+            il.Append(Instruction.Create(OpCodes.Callvirt, _getSelectedIndex));
+            il.Append(Instruction.Create(OpCodes.Ldc_I4_0));
+            var blt = Instruction.Create(OpCodes.Blt, ret);
+            il.Append(blt);
+
+            // ClsMain.FANSSelectName = ClsMain.cmbValue2.Text;
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field));
+            il.Append(Instruction.Create(OpCodes.Callvirt, _ctrlGetText));
+            il.Append(Instruction.Create(OpCodes.Stsfld, _fansSelectNameField));
+
+            // IniFunc.writeString("system", "FANSSelectName", ClsMain.FANSSelectName, ClsMain.iniPath);
+            il.Append(Instruction.Create(OpCodes.Ldstr, "system"));
+            il.Append(Instruction.Create(OpCodes.Ldstr, "FANSSelectName"));
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _fansSelectNameField));
+            il.Append(Instruction.Create(OpCodes.Ldsfld, _iniPathField));
+            il.Append(Instruction.Create(OpCodes.Call, _writeString));
+
+            il.Append(ret);
+
+            _frmMain.Methods.Add(handler);
+            _fanCmbHandler = handler;
+        }
+
+        // ---- Feature 2d: run the app's (never-called) ShowCmb so the combo is populated ----
+
+        public void PatchShowCmbCall()
+        {
+            var body = _getPCParam.Body;
+            var il = body.GetILProcessor();
+
+            Instruction tryStart = body.ExceptionHandlers.Select(h => h.TryStart).FirstOrDefault();
+            if (tryStart == null) throw new Exception("no try block found in GetPCParam");
+
+            // this.ShowCmb();
+            Instruction ld = Instruction.Create(OpCodes.Ldarg_0);
+            Instruction call = Instruction.Create(OpCodes.Call, _showCmb);
+            il.InsertBefore(tryStart, ld);
+            il.InsertBefore(tryStart, call);
+        }
+
+        // ---- Feature 4: keep the value labels glued to the stretched skin ----
+
+        public void PatchResizeLayoutFix()
+        {
+            var body = _resize.Body;
+            var il = body.GetILProcessor();
+            var first = body.Instructions[0];
+
+            var locW = new VariableDefinition(_module.TypeSystem.Int32);
+            var locH = new VariableDefinition(_module.TypeSystem.Int32);
+            body.Variables.Add(locW);
+            body.Variables.Add(locH);
+            body.InitLocals = true;
+            body.MaxStackSize = 8;
+
+            Instruction[] block =
+            {
+                // int w = panel8.Width; int h = panel8.Height;
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldfld, _panel8Field),
+                Instruction.Create(OpCodes.Callvirt, _ctrlGetWidth),
+                Instruction.Create(OpCodes.Stloc, locW),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldfld, _panel8Field),
+                Instruction.Create(OpCodes.Callvirt, _ctrlGetHeight),
+                Instruction.Create(OpCodes.Stloc, locH),
+
+                // lab_Value1.Location = new Point(375 * w / 722, 339 * h / 685);
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldfld, _labValue1Field),
+                Instruction.Create(OpCodes.Ldc_I4, 375),
+                Instruction.Create(OpCodes.Ldloc, locW),
+                Instruction.Create(OpCodes.Mul),
+                Instruction.Create(OpCodes.Ldc_I4, 722),
+                Instruction.Create(OpCodes.Div),
+                Instruction.Create(OpCodes.Ldc_I4, 339),
+                Instruction.Create(OpCodes.Ldloc, locH),
+                Instruction.Create(OpCodes.Mul),
+                Instruction.Create(OpCodes.Ldc_I4, 685),
+                Instruction.Create(OpCodes.Div),
+                Instruction.Create(OpCodes.Newobj, _pointCtor),
+                Instruction.Create(OpCodes.Callvirt, _setLocation),
+
+                // lab_Value2.Location = new Point(375 * w / 722, 527 * h / 685);
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldfld, _labValue2Field),
+                Instruction.Create(OpCodes.Ldc_I4, 375),
+                Instruction.Create(OpCodes.Ldloc, locW),
+                Instruction.Create(OpCodes.Mul),
+                Instruction.Create(OpCodes.Ldc_I4, 722),
+                Instruction.Create(OpCodes.Div),
+                Instruction.Create(OpCodes.Ldc_I4, 527),
+                Instruction.Create(OpCodes.Ldloc, locH),
+                Instruction.Create(OpCodes.Mul),
+                Instruction.Create(OpCodes.Ldc_I4, 685),
+                Instruction.Create(OpCodes.Div),
+                Instruction.Create(OpCodes.Newobj, _pointCtor),
+                Instruction.Create(OpCodes.Callvirt, _setLocation),
+
+                // cmbValue2.Location = new Point(lab_Value2.Left, lab_Value2.Bottom + 6);
+                Instruction.Create(OpCodes.Ldsfld, _cmbValue2Field),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldfld, _labValue2Field),
+                Instruction.Create(OpCodes.Callvirt, _ctrlGetLeft),
+                Instruction.Create(OpCodes.Ldarg_0),
+                Instruction.Create(OpCodes.Ldfld, _labValue2Field),
+                Instruction.Create(OpCodes.Callvirt, _ctrlGetBottom),
+                Instruction.Create(OpCodes.Ldc_I4, 6),
+                Instruction.Create(OpCodes.Add),
+                Instruction.Create(OpCodes.Newobj, _pointCtor),
+                Instruction.Create(OpCodes.Callvirt, _setLocation),
+            };
+
+            foreach (var ins in block) il.InsertBefore(first, ins);
 
             body.SimplifyMacros();
             body.OptimizeMacros();
@@ -604,6 +857,27 @@ class Patcher
             if (ctor == null) return false;
             return ctor.Body.Instructions.Any(i =>
                 i.OpCode == OpCodes.Ldsfld && (i.Operand as FieldReference)?.Name == "cmbValue2");
+        }
+
+        public bool HasShowCmbCall()
+        {
+            return _getPCParam.Body.Instructions.Any(i =>
+                i.OpCode == OpCodes.Call && (i.Operand as MethodReference)?.Name == "ShowCmb");
+        }
+
+        public bool HasResizeLayoutFix()
+        {
+            return _resize.Body.Instructions.Any(i =>
+                i.OpCode == OpCodes.Ldc_I4 && (int)i.Operand == 722);
+        }
+
+        public bool HasFanCmbHandler()
+        {
+            bool hasMethod = _frmMain.Methods.Any(m => m.Name == "FanCmb_SelectedIndexChanged");
+            var ctor = _frmMain.Methods.FirstOrDefault(m => m.IsConstructor && !m.IsStatic);
+            bool wired = ctor != null && ctor.Body.Instructions.Any(i =>
+                i.OpCode == OpCodes.Callvirt && (i.Operand as MethodReference)?.Name == "add_SelectedIndexChanged");
+            return hasMethod && wired;
         }
 
         public bool HasReorderHelper()
