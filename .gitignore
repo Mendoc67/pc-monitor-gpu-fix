@@ -1,0 +1,16 @@
+# Build output
+artifacts/
+bin/
+obj/
+*.user
+.vs/
+
+# Machine-generated results
+verify_result.txt
+deploy_result.txt
+*.patched
+*.patched.*
+
+# Local backups of proprietary binaries (never commit these)
+*.bak
+backup/
